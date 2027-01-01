@@ -1,29 +1,59 @@
+const AUTO_ARCHIVE_START = Date.now();
+const AUTO_ARCHIVE_BUDGET_MS = 4.5 * 60 * 1000; // stop before the 6-minute limit
+
 /**
  * Archives email threads in Gmail based on specified criteria.
  *
+ * Processes up to 500 threads per call and stops cleanly when the time budget,
+ * shared by all calls in the same execution, is used up. The next run picks up
+ * whatever is left.
+ *
+ * Example: autoArchiveHelper('MyLabel', 30);
+ * This will archive email threads that have the label 'MyLabel' and are older than 30 days.
+ *
  * @param {string} labelName - The name of the label to search for.
- * @param {number} numDays - The number of days before which the email threads should be older.
+ * @param {number} numDays - The number of days before which the email threads should be older (whole number, 1 or more).
+ * @return {number} The number of threads archived.
  */
 function autoArchiveHelper(labelName, numDays) {
-  /**
-   * Example usage:
-   * autoArchiveHelper('MyLabel', 30);
-   * This will archive email threads that have the label 'MyLabel' and are older than 30 days.
-   */
-  
-  Logger.log('Running archiver for %s numDays: %s',labelName, numDays);
-  let query = 'is:inbox -is:important label:{{LABEL_NAME}} older_than:{{NUMDAYS}}d';
-  query = query.replace('{{LABEL_NAME}}',labelName).replace('{{NUMDAYS}}',numDays);
-  Logger.log(query);
+  if (!labelName || !Number.isInteger(Number(numDays)) || Number(numDays) < 1) {
+    throw new Error(`Invalid input: label="${labelName}", numDays=${numDays}`);
+  }
+  const outOfTime = () => Date.now() - AUTO_ARCHIVE_START > AUTO_ARCHIVE_BUDGET_MS;
+  if (outOfTime()) {
+    console.warn(`[${labelName}] skipped: time budget used up`);
+    return 0;
+  }
 
-  let threads = GmailApp.search(query,0,500);
-  
-  Logger.log('Found %s emails threads.', threads.length);
-  let batch_size = 100;
-  while (threads.length) {
-    let this_batch_size = Math.min(threads.length, batch_size);
-    let this_batch = threads.splice(0, this_batch_size);
-    GmailApp.moveThreadsToArchive(this_batch);
+  const t0 = Date.now();
+  const query = `is:inbox -is:important label:${labelName} older_than:${numDays}d`;
+  const threads = retryOnce_(() => GmailApp.search(query, 0, 500));
+  const searchMs = Date.now() - t0;
+
+  let archived = 0;
+  while (archived < threads.length && !outOfTime()) {
+    const batch = threads.slice(archived, archived + 50);
+    retryOnce_(() => GmailApp.moveThreadsToArchive(batch));
+    archived += batch.length;
+  }
+  console.log(`[${labelName}] archived ${archived}/${threads.length}, ` +
+    `search ${searchMs} ms, total ${Date.now() - t0} ms`);
+  return archived;
+}
+
+/**
+ * Runs fn and retries it once after 3 seconds if it throws.
+ *
+ * @param {Function} fn - The function to run.
+ * @return {*} The result of fn.
+ */
+function retryOnce_(fn) {
+  try {
+    return fn();
+  } catch (e) {
+    console.warn(`Retrying after: ${e.message}`);
+    Utilities.sleep(3000);
+    return fn();
   }
 }
 
